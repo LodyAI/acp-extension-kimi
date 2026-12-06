@@ -417,6 +417,59 @@ maxContextSize = 8192
     });
   });
 
+  it('waits for a queued session/prompt submitted while an engine-initiated turn is running', async () => {
+    const c = await boot();
+    const { sessionId } = (await c.send('session/new', { cwd: homeDir, mcpServers: [] })) as {
+      sessionId: string;
+    };
+    const bg = Promise.withResolvers<void>();
+    scripted!.mockNextProviderResponse({
+      parts: [{ type: 'text', text: 'background reply' }],
+      beforeResponse: () => bg.promise,
+    });
+    scripted!.mockNextText('queued user reply');
+
+    await c.server.klient
+      .session(sessionId)
+      .agent('main')
+      .prompt({ input: [{ type: 'text', text: 'background work' }] });
+
+    await vi.waitFor(() => {
+      expect(scripted!.callCount()).toBe(1);
+    });
+
+    const prompt = c.send('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'follow up while busy' }],
+    });
+    let settled = false;
+    void prompt.then(() => {
+      settled = true;
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      // Must stay in flight while the engine-initiated turn is running rather
+      // than returning an immediate empty end_turn.
+      expect(settled).toBe(false);
+    } finally {
+      bg.resolve();
+    }
+
+    const result = (await prompt) as { stopReason: string };
+    expect(result.stopReason).toBe('end_turn');
+    const chunks = c.received
+      .filter((entry) => entry.method === 'session/update')
+      .map(
+        (entry) =>
+          (entry.params as { update?: { sessionUpdate?: string; content?: { text?: string } } })
+            ?.update,
+      )
+      .filter((update) => update?.sessionUpdate === 'agent_message_chunk')
+      .map((update) => update?.content?.text ?? '')
+      .join('');
+    expect(chunks).toContain('queued user reply');
+  }, 30_000);
+
   it('keeps reasoning separate across multiple requests and cumulative usage updates', async () => {
     const c = await boot();
     const { sessionId } = (await c.send('session/new', { cwd: homeDir, mcpServers: [] })) as {
