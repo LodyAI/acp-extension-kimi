@@ -2,7 +2,7 @@ import type { SessionNotification } from '@agentclientprotocol/sdk';
 import type { ForkTurnSummary } from '@moonshot-ai/agent-core-v2';
 import type { AgentTaskInfo, Klient } from '@moonshot-ai/klient';
 import { isLodySubagentEvent, type LodySubagentEvent } from 'acp-extension-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { AcpClient } from '../src/acp-client';
 import type { IAcpConnection } from '../src/acp-fs';
@@ -21,12 +21,14 @@ type Listener = (event: unknown) => void;
 function makeFakeKlient(
   forkTurns: readonly ForkTurnSummary[] = [],
   usage: () => unknown = () => ({}),
+  promptImpl?: (input: { readonly promptId?: string }) => Promise<{ readonly turn_id: number } | undefined>,
 ): {
   readonly klient: Klient;
   readonly titleState: { title: string; kind: string; fail: boolean };
   emit(event: string, payload: unknown): void;
   emitAgent(agentId: string, event: string, payload: unknown): void;
   readonly prompts: number[];
+  readonly promptIds: Array<string | undefined>;
   readonly forks: Array<Record<string, unknown> | undefined>;
   readonly cancels: number;
 } {
@@ -46,11 +48,16 @@ function makeFakeKlient(
     };
   };
   const prompts: number[] = [];
+  const promptIds: Array<string | undefined> = [];
   let cancels = 0;
   let nextTurnId = 1;
   const agent = {
     events: { on, onError: () => ({ dispose: () => {} }) },
-    prompt: () => {
+    prompt: (input: { readonly promptId?: string } = {}) => {
+      promptIds.push(input.promptId);
+      if (promptImpl !== undefined) {
+        return promptImpl(input);
+      }
       const turnId = nextTurnId++;
       prompts.push(turnId);
       return Promise.resolve({ turn_id: turnId });
@@ -130,6 +137,7 @@ function makeFakeKlient(
       for (const listener of childListeners.get(id)?.get(event) ?? []) listener(payload);
     },
     prompts,
+    promptIds,
     forks,
     get cancels() {
       return cancels;
@@ -168,11 +176,30 @@ function subagentTask(overrides: Partial<AgentTaskInfo> = {}): AgentTaskInfo {
   } as AgentTaskInfo;
 }
 
+function processTask(overrides: Partial<AgentTaskInfo> = {}): AgentTaskInfo {
+  return {
+    kind: 'process',
+    taskId: 'bash-1',
+    description: 'run background shell',
+    command: 'sleep 10',
+    pid: 12345,
+    exitCode: null,
+    status: 'running',
+    detached: true,
+    startedAt: 0,
+    endedAt: null,
+    ...overrides,
+  } as AgentTaskInfo;
+}
+
 /** Let queued microtasks (and the settlement they carry) run. */
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-async function startSession(forkTurns: readonly ForkTurnSummary[] = []) {
-  const fake = makeFakeKlient(forkTurns);
+async function startSession(
+  forkTurns: readonly ForkTurnSummary[] = [],
+  promptImpl?: (input: { readonly promptId?: string }) => Promise<{ readonly turn_id: number } | undefined>,
+) {
+  const fake = makeFakeKlient(forkTurns, () => ({}), promptImpl);
   const { conn, updates } = makeFakeConn();
   const session = new AcpSession(conn, fake.klient, SESSION_ID, acpConnection, false);
   await session.init();
@@ -421,6 +448,141 @@ describe('background subagent work and the client prompt', () => {
     fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
 
     await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
+  });
+
+  it('keeps the prompt in flight until a detached process task terminated during the turn finishes its wake turn', async () => {
+    const { fake, session, updates } = await startSession();
+
+    const pending = session.prompt([{ type: 'text', text: 'run long bash' }]);
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await flush();
+
+    fake.emit('turn.started', { turnId: 1 });
+    fake.emit('task.started', { info: processTask() });
+    fake.emit('assistant.delta', { turnId: 1, delta: 'started command' });
+    fake.emit('task.terminated', {
+      info: processTask({ status: 'killed', endedAt: 1 }),
+    });
+    fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
+    await flush();
+
+    // The detached process already terminated during turn 1, so the engine owes
+    // a follow-up wake turn and `session/prompt` must not settle early.
+    expect(settled).toBe(false);
+
+    fake.emit('turn.started', { turnId: 2 });
+    fake.emit('assistant.delta', { turnId: 2, delta: 'handled process exit' });
+    await flush();
+    expect(settled).toBe(false);
+
+    fake.emit('turn.ended', { turnId: 2, reason: 'completed' });
+    await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(assistantText(updates)).toEqual(['started command', 'handled process exit']);
+  });
+
+  it('does not hold the prompt for a still-running detached process (e.g. a dev server)', async () => {
+    const { fake, session } = await startSession();
+
+    const pending = session.prompt([{ type: 'text', text: 'start dev server' }]);
+    await flush();
+    fake.emit('turn.started', { turnId: 1 });
+    fake.emit('task.started', { info: processTask() });
+    fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
+
+    await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
+  });
+
+  it('does not exhaust wake-turn grace while the spawning turn is still running', async () => {
+    vi.useFakeTimers();
+    try {
+      const { fake, session } = await startSession();
+
+      const pending = session.prompt([{ type: 'text', text: 'long turn after task end' }]);
+      let settled = false;
+      void pending.then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+
+      fake.emit('turn.started', { turnId: 1 });
+      fake.emit('task.started', { info: processTask() });
+      fake.emit('task.terminated', {
+        info: processTask({ status: 'completed', endedAt: 1 }),
+      });
+
+      // Advance past WAKE_TURN_GRACE_MS (10s) while turn 1 is still running.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(settled).toBe(false);
+
+      fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
+      await Promise.resolve();
+      // Grace starts only once turn 1 drains, so the prompt stays held for turn 2.
+      expect(settled).toBe(false);
+
+      fake.emit('turn.started', { turnId: 2 });
+      fake.emit('turn.ended', { turnId: 2, reason: 'completed' });
+      await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a queued prompt submitted while an engine-initiated turn is running instead of resolving empty end_turn', async () => {
+    const { fake, session, updates } = await startSession([], () => Promise.resolve(undefined));
+
+    // Engine opened a background turn (e.g. late process wake or cron fire) while idle.
+    fake.emit('turn.started', { turnId: 1 });
+    fake.emit('assistant.delta', { turnId: 1, delta: 'background work' });
+    await flush();
+
+    // User sends a follow-up prompt while turn 1 is still active; the engine queues
+    // it and `agent.prompt()` resolves to `undefined`.
+    const pending = session.prompt([{ type: 'text', text: 'follow up' }]);
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await flush();
+
+    expect(settled).toBe(false);
+    const submittedPromptId = fake.promptIds.at(-1);
+    expect(submittedPromptId).toBeDefined();
+
+    // Turn 1 finishes without prematurely settling the queued user prompt.
+    fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
+    await flush();
+    expect(settled).toBe(false);
+
+    // Engine dequeues the user prompt as turn 2 with matching promptId.
+    fake.emit('turn.started', { turnId: 2, promptId: submittedPromptId, origin: { kind: 'user' } });
+    fake.emit('assistant.delta', { turnId: 2, delta: 'answered follow up' });
+    await flush();
+    expect(settled).toBe(false);
+
+    fake.emit('turn.ended', { turnId: 2, reason: 'completed' });
+    await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(assistantText(updates)).toEqual(['background work', 'answered follow up']);
+  });
+
+  it('settles a queued prompt as cancelled when prompt.aborted fires before launch', async () => {
+    const { fake, session } = await startSession([], () => Promise.resolve(undefined));
+
+    fake.emit('turn.started', { turnId: 1 });
+    const pending = session.prompt([{ type: 'text', text: 'cancel me while queued' }]);
+    await flush();
+
+    const submittedPromptId = fake.promptIds.at(-1);
+    expect(submittedPromptId).toBeDefined();
+
+    fake.emit('prompt.aborted', {
+      type: 'prompt.aborted',
+      promptId: submittedPromptId,
+      abortedAt: new Date().toISOString(),
+    });
+    await expect(pending).resolves.toEqual({ stopReason: 'cancelled' });
   });
 });
 
