@@ -167,6 +167,14 @@ interface TurnDriver {
   resolve(response: PromptResponse): void;
   reject(error: unknown): void;
   turnId?: number;
+  readonly promptId?: string;
+  /** True once `agent.prompt()` returned `undefined` because the engine queued the prompt behind active work. */
+  queued?: boolean;
+  /** True when the engine already had active work when this prompt was submitted. */
+  readonly submittedWhileBusy: boolean;
+  /** Turns already running before this prompt was submitted; their events must not wait in `early`. */
+  readonly preexistingTurns: ReadonlySet<number>;
+  titleRequested?: boolean;
   settled: boolean;
   cancelRequested?: boolean;
   early: Array<{ readonly turnId: number; readonly dispatch: () => void }>;
@@ -239,9 +247,14 @@ export class AcpSession {
    * nothing instead.
    */
   /**
-   * Set when the last subagent task terminated and the engine still owes its
-   * wake turn. Blocks settlement across that gap so the result lands inside
-   * the prompt that started the work; {@link WAKE_TURN_GRACE_MS} bounds it.
+   * True when a detached task (`agent` or `process`) has terminated and the
+   * engine still owes its wake turn. Armed at `task.terminated` and bounded
+   * once active turns and subagents drain by {@link WAKE_TURN_GRACE_MS}.
+   */
+  private wakeTurnPending = false;
+  /**
+   * Set while holding settlement across the gap between a terminated detached
+   * task draining and its wake turn arriving; {@link WAKE_TURN_GRACE_MS} bounds it.
    */
   private wakeTurnGrace: ReturnType<typeof setTimeout> | undefined;
   /**
@@ -346,7 +359,9 @@ export class AcpSession {
         this.runningTurns.add(event.turnId);
         this.assignForkTurnIndex(event);
         // The awaited wake turn arrived: `runningTurns` now holds settlement.
+        this.wakeTurnPending = false;
         this.clearWakeTurnGrace();
+        this.bindDriverToStartedTurn(event);
       }),
       events.on('turn.ended', (event) => {
         this.runningTurns.delete(event.turnId);
@@ -358,6 +373,37 @@ export class AcpSession {
           this.onTurnEnded(event);
         });
         this.settleHeldPromptIfDrained();
+      }),
+      events.on('prompt.aborted', (event) => {
+        const driver = this.driver;
+        if (
+          driver === undefined ||
+          driver.settled ||
+          driver.promptId === undefined ||
+          event.promptId !== driver.promptId
+        ) {
+          return;
+        }
+        this.settleDriver(driver, () => {
+          driver.resolve({ stopReason: 'cancelled' });
+        });
+      }),
+      events.on('prompt.completed', (event) => {
+        const driver = this.driver;
+        if (
+          driver === undefined ||
+          driver.settled ||
+          driver.turnId !== undefined ||
+          driver.promptId === undefined ||
+          event.promptId !== driver.promptId
+        ) {
+          return;
+        }
+        this.settleDriver(driver, () => {
+          driver.resolve({
+            stopReason: driver.cancelRequested === true ? 'cancelled' : 'end_turn',
+          });
+        });
       }),
       events.on('agent.status.updated', (event) => {
         if (event['usage'] !== undefined) void this.emitDetailedUsageUpdate();
@@ -387,11 +433,17 @@ export class AcpSession {
         if (event.info.kind === 'agent') {
           void this.emitDetailedUsageUpdate();
           this.activeSubagentTasks.delete(event.info.taskId);
-          if (this.activeSubagentTasks.size === 0 && expectsWakeTurn(event.info)) {
+        }
+        if (
+          expectsWakeTurn(event.info) &&
+          (event.info.kind === 'agent' || event.info.kind === 'process')
+        ) {
+          this.wakeTurnPending = true;
+          if (this.runningTurns.size === 0 && this.activeSubagentTasks.size === 0) {
             this.startWakeTurnGrace();
           }
-          this.settleHeldPromptIfDrained();
         }
+        this.settleHeldPromptIfDrained();
         void this.emitTaskLifecycle('terminated', event.info);
       }),
       // Compaction runs as a background LLM task outside any turn, so these
@@ -461,6 +513,7 @@ export class AcpSession {
 
   dispose(): void {
     this.subagentEvents?.dispose();
+    this.wakeTurnPending = false;
     this.clearWakeTurnGrace();
     this.cancel();
     const driver = this.driver;
@@ -678,41 +731,96 @@ export class AcpSession {
 
   private driveTurn(input: readonly ContentPart[]): Promise<PromptResponse> {
     this.assertNoActiveTurn();
-    return this.driveLaunch(this.agent.prompt({ input }));
+    const promptId = randomUUID();
+    return this.driveLaunch(this.agent.prompt({ input, promptId }), promptId);
   }
 
-  private driveLaunch(launch: Promise<PromptLaunchResult>): Promise<PromptResponse> {
+  private hasQueuedPromptWork(): boolean {
+    return (
+      this.runningTurns.size > 0 ||
+      this.activeSubagentTasks.size > 0 ||
+      this.wakeTurnPending ||
+      this.activeCompaction !== undefined
+    );
+  }
+
+  private requestTitleGeneration(driver: TurnDriver): void {
+    if (driver.titleRequested) return;
+    driver.titleRequested = true;
+    void this.session.generateTitle().catch((error) => {
+      log.warn('acp: title generation failed', {
+        sessionId: this.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  private bindDriverToStartedTurn(event: AgentEventPayloads['turn.started']): void {
+    const driver = this.driver;
+    if (
+      driver === undefined ||
+      driver.settled ||
+      driver.turnId !== undefined ||
+      driver.promptId === undefined ||
+      event.promptId !== driver.promptId
+    ) {
+      return;
+    }
+    driver.turnId = event.turnId;
+    driver.queued = false;
+    this.requestTitleGeneration(driver);
+    if (driver.cancelRequested === true) {
+      this.cancelAgentTurn('deferred queued cancel', event.turnId);
+    }
+    for (const early of driver.early.splice(0)) {
+      if (early.turnId === driver.turnId) early.dispatch();
+    }
+  }
+
+  private driveLaunch(
+    launch: Promise<PromptLaunchResult>,
+    promptId?: string,
+  ): Promise<PromptResponse> {
     return new Promise<PromptResponse>((resolve, reject) => {
-      const driver: TurnDriver = { resolve, reject, settled: false, early: [] };
+      const driver: TurnDriver = {
+        resolve,
+        reject,
+        promptId,
+        submittedWhileBusy: this.hasQueuedPromptWork(),
+        preexistingTurns: new Set(this.runningTurns),
+        settled: false,
+        early: [],
+      };
       this.driver = driver;
       launch.then(
         (launched) => {
           if (launched !== undefined) {
-            void this.session.generateTitle().catch((error) => {
-              log.warn('acp: title generation failed', {
-                sessionId: this.sessionId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
+            this.requestTitleGeneration(driver);
           }
           if (driver.settled) return;
           if (launched === undefined) {
+            if (driver.turnId !== undefined) return;
+            if (driver.promptId !== undefined && (driver.submittedWhileBusy || this.hasQueuedPromptWork())) {
+              driver.queued = true;
+              for (const early of driver.early.splice(0)) {
+                early.dispatch();
+              }
+              return;
+            }
             this.settleDriver(driver, () => {
               resolve({ stopReason: driver.cancelRequested === true ? 'cancelled' : 'end_turn' });
             });
             return;
           }
-          driver.turnId = launched.turn_id;
-          if (driver.cancelRequested === true) {
-            void this.agent.cancel({ turnId: launched.turn_id }).catch((error) => {
-              log.warn('acp: deferred cancel failed', {
-                sessionId: this.sessionId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          }
-          for (const early of driver.early.splice(0)) {
-            if (early.turnId === driver.turnId) early.dispatch();
+          if (driver.turnId === undefined) {
+            driver.turnId = launched.turn_id;
+            driver.queued = false;
+            if (driver.cancelRequested === true) {
+              this.cancelAgentTurn('deferred cancel', launched.turn_id);
+            }
+            for (const early of driver.early.splice(0)) {
+              if (early.turnId === driver.turnId) early.dispatch();
+            }
           }
         },
         (error) => {
@@ -726,7 +834,13 @@ export class AcpSession {
 
   private dispatchTurnEvent(turnId: number, dispatch: () => void): void {
     const driver = this.driver;
-    if (driver !== undefined && !driver.settled && driver.turnId === undefined) {
+    if (
+      driver !== undefined &&
+      !driver.settled &&
+      driver.turnId === undefined &&
+      !driver.queued &&
+      !driver.preexistingTurns.has(turnId)
+    ) {
       driver.early.push({ turnId, dispatch });
       return;
     }
@@ -999,6 +1113,10 @@ export class AcpSession {
     if (stopReason === undefined) return;
     if (this.runningTurns.size > 0) return;
     if (this.activeSubagentTasks.size > 0) return;
+    if (this.wakeTurnPending) {
+      if (this.wakeTurnGrace === undefined) this.startWakeTurnGrace();
+      return;
+    }
     if (this.wakeTurnGrace !== undefined) return;
     driver.pendingStopReason = undefined;
     this.settleDriver(driver, () => {
@@ -1008,14 +1126,14 @@ export class AcpSession {
 
   /**
    * Hold settlement across the gap between `task.terminated` and its wake
-   * turn. Armed whatever the spawning turn is doing: when the task finishes
-   * first, this is what keeps the turn's own end from settling before the
-   * report arrives.
+   * turn. Armed once active turns and subagents have drained so a long-running
+   * spawning turn cannot exhaust the grace window before `turn.ended`.
    */
   private startWakeTurnGrace(): void {
     this.clearWakeTurnGrace();
     const timer = setTimeout(() => {
       this.wakeTurnGrace = undefined;
+      this.wakeTurnPending = false;
       this.settleHeldPromptIfDrained();
     }, WAKE_TURN_GRACE_MS);
     // The grace period must never be the reason the process stays alive.
@@ -1222,6 +1340,7 @@ export class AcpSession {
       // waiting. Detached subagents keep running on purpose — they outlive
       // the turn by design and have their own cancellation surface.
       if (this.runningTurns.size > 0) this.cancelAgentTurn('held prompt');
+      this.wakeTurnPending = false;
       this.clearWakeTurnGrace();
       driver.pendingStopReason = undefined;
       this.settleDriver(driver, () => {
