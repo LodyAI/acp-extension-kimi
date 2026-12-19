@@ -1332,7 +1332,12 @@ export class AcpSession {
       pending.aborted = true;
     }
     const driver = this.driver;
-    if (driver === undefined || driver.settled) return;
+    if (driver === undefined || driver.settled) {
+      this.wakeTurnPending = false;
+      this.clearWakeTurnGrace();
+      if (this.runningTurns.size > 0) this.cancelAgentTurn('out-of-turn');
+      return;
+    }
     if (driver.pendingStopReason !== undefined) {
       // The prompt is only being held open for background work; its own turn
       // is already over. Cancel whatever the engine opened in the meantime (a
