@@ -410,6 +410,28 @@ describe('background subagent work and the client prompt', () => {
     expect(fake.cancels).toBe(1);
   });
 
+  it('cancels an out-of-turn engine turn when no prompt is in flight and stays quiet when idle', async () => {
+    const { fake, session } = await startSession();
+
+    const first = session.prompt([{ type: 'text', text: 'first' }]);
+    await flush();
+    fake.emit('turn.started', { turnId: 1 });
+    fake.emit('assistant.delta', { turnId: 1, delta: 'done' });
+    fake.emit('turn.ended', { turnId: 1, reason: 'completed' });
+    await expect(first).resolves.toEqual({ stopReason: 'end_turn' });
+
+    // Idle with no running turns: cancel is a no-op.
+    session.cancel();
+    expect(fake.cancels).toBe(0);
+
+    // Engine opens an out-of-turn wake/cron turn after session/prompt already settled.
+    fake.emit('turn.started', { turnId: 2 });
+    await flush();
+
+    session.cancel();
+    expect(fake.cancels).toBe(1);
+  });
+
   it('names the tool on the wire even when the card title is a description', async () => {
     const { fake, session, updates } = await startSession();
 
